@@ -23,8 +23,7 @@ setup(
     license='UNLICENSED',
     entry_points={
         'console_scripts': [
-            'starter_node = irs_solution.starter_node:main',
-            'planner_node = irs_solution.planner_node:main',
+            'navigator_node = irs_solution.navigator_node:main',
         ],
     },
 )
