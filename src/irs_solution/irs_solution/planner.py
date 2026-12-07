@@ -249,4 +249,19 @@ class GridPlanner:
                 continue
             pts = [start] + [self._world(*c) for c in cells] + [goal]
             return self._resample(self._simplify(pts, mi))
+        return self._plan_relaxed(start, goal)
+
+    def _plan_relaxed(self, start, goal):
+        for mi in range(len(self._mask.masks)):
+            goal_free = self._nearest_free(*self._cell(*goal), mi)
+            if goal_free is None:
+                continue
+            free_start = self._nearest_free(*self._cell(*start), mi)
+            if free_start is None:
+                continue
+            cells = self._astar(free_start, goal_free, mi)
+            if not cells:
+                continue
+            pts = [start] + [self._world(*c) for c in cells] + [goal]
+            return self._resample(self._simplify(pts, mi))
         return None

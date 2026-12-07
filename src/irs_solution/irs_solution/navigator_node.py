@@ -100,6 +100,7 @@ class NavigatorNode(Node):
         self._distortion = np.zeros(5, dtype=float)
         self._marker_transforms = {}
         self._map_received = False
+        self._odom_at_fix = None
 
         self._ready = False
         self._resetting = True
@@ -313,6 +314,7 @@ class NavigatorNode(Node):
                 self._map_to_odom = compose_pose2d((x, y, yaw), inverse_pose2d(odom_pose))
                 self._localized = True
                 self._fix_count = 2
+                self._odom_at_fix = odom_pose
                 self.get_logger().info(
                     f'Localized: marker={m["marker_id"]} area={area:.0f} '
                     f'pose ({x:.3f}, {y:.3f}, {yaw:.3f})')
@@ -329,6 +331,7 @@ class NavigatorNode(Node):
             self._fix_count += 1
             if error < 0.008 and abs(dyaw) < 0.006:
                 return
+            self._odom_at_fix = odom_pose
             gain = 0.7 if self._fix_count < 8 else 0.35
             corrected = (
                 predicted[0] + gain * dx,
@@ -573,13 +576,15 @@ class NavigatorNode(Node):
                 if now < self._motion_ready_ns:
                     self._publish_command(0.0, 0.0)
                     return
-                self._publish_command(0.0, self.search_angular)
                 if self._localized and self._fix_count >= self.required_fixes:
                     self._state = 'settle'
-                    self._state_deadline_ns = now + 250_000_000
+                    self._state_deadline_ns = now + 400_000_000
                     self._publish_command(0.0, 0.0)
-                elif now - self._search_started_ns > self.search_timeout * 1e9:
+                    return
+                if now - self._search_started_ns > self.search_timeout * 1e9:
                     self._fail_locked('localization marker not found')
+                    return
+                self._publish_command(0.0, self.search_angular)
                 return
 
             if state == 'settle':
@@ -600,10 +605,18 @@ class NavigatorNode(Node):
                     self._fail_locked('goal disappeared')
                     return
                 current = self._current_pose_locked()
-                path = self._planner.plan((current[0], current[1]),
-                                          (target[0], target[1]), target[2])
+                path = None
+                for _ in range(3):
+                    path = self._planner.plan((current[0], current[1]),
+                                              (target[0], target[1]), target[2])
+                    if path:
+                        break
+                    if not self._relocalize_locked():
+                        break
+                    current = self._current_pose_locked()
                 if not path:
-                    self._fail_locked('planner could not find a safe path')
+                    self._state = 'search'
+                    self._search_started_ns = now
                     return
                 self._publish_path_locked(path, target, current)
                 self._path = path
@@ -630,6 +643,19 @@ class NavigatorNode(Node):
                 return
 
             self._publish_command(0.0, 0.0)
+
+    def _relocalize_locked(self):
+        if self._odom_at_fix is None:
+            return False
+        here = self._odom.pose()
+        moved = math.hypot(here[0] - self._odom_at_fix[0], here[1] - self._odom_at_fix[1])
+        turned = abs(wrap_angle(here[2] - self._odom_at_fix[2]))
+        if moved < 0.02 and turned < 0.05:
+            return False
+        self._pending_fix = None
+        self._localized = False
+        self._fix_count = 0
+        return True
 
     def _fail_locked(self, reason):
         self._goal_outcome = 'failed'
