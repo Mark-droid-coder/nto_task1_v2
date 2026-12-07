@@ -1,221 +1,252 @@
-"""Планирование безопасного пути по карте стоимости."""
+"""Grid planner on the static map with an exact footprint safety test."""
 
 import heapq
 import math
 
 import numpy as np
 
+FOOTPRINT = [
+    (-0.095, -0.070), (0.080, -0.070), (0.080, 0.070), (-0.095, 0.070),
+]
+
+
+def _point_in_poly(x, y, poly):
+    inside = False
+    n = len(poly)
+    for i in range(n):
+        x1, y1 = poly[i]
+        x2, y2 = poly[(i + 1) % n]
+        if (y1 > y) != (y2 > y):
+            if x < (x2 - x1) * (y - y1) / (y2 - y1) + x1:
+                inside = not inside
+    return inside
+
+
+class FootprintMask:
+    def __init__(self, reach=0.12, step=0.01):
+        self.reach = reach
+        self.step = step
+        angles = [0.0]
+        k = 1
+        while True:
+            a = k * math.radians(10.0)
+            angles.extend([a, -a])
+            k += 1
+            if a >= math.pi - 1e-9:
+                break
+        self.yaws = sorted(angles)
+        span = int(math.ceil(2.0 * reach / step)) + 1
+        self.span = span
+        self.masks = []
+        for yaw in self.yaws:
+            c, s = math.cos(yaw), math.sin(yaw)
+            pts = [(c * px - s * py, s * px + c * py) for px, py in FOOTPRINT]
+            area = sum(pts[i][0] * pts[(i + 1) % 4][1] - pts[(i + 1) % 4][0] * pts[i][1]
+                       for i in range(4))
+            if area < 0:
+                pts = list(reversed(pts))
+            lo_x = min(p[0] for p in pts)
+            hi_x = max(p[0] for p in pts)
+            lo_y = min(p[1] for p in pts)
+            hi_y = max(p[1] for p in pts)
+            cells = []
+            for i in range(span):
+                for j in range(span):
+                    x = i * step - reach
+                    y = j * step - reach
+                    if lo_x - step <= x <= hi_x + step and lo_y - step <= y <= hi_y + step:
+                        if _point_in_poly(x, y, pts):
+                            cells.append((i, j))
+            arr = np.array(cells, dtype=np.float64)
+            arr[:, 0] = np.rint((arr[:, 0] * step - reach) / 0.05)
+            arr[:, 1] = np.rint((arr[:, 1] * step - reach) / 0.05)
+            self.masks.append(arr.astype(np.int32))
+
 
 class GridPlanner:
-    """Строит путь по costmap, раздутой под габариты ровера.
-
-    Costmap уже учитывает радиус робота и защитный отступ. Для планирования
-    используется порог стоимости, при котором центр робота остаётся на
-    безопасном расстоянии от стен.
-    """
-
-    def __init__(self, blocked_cost: int = 30, coarse_resolution: float = 0.05):
-        self.blocked_cost = int(blocked_cost)
-        self.coarse_resolution = float(coarse_resolution)
-        self._costmap = None
+    def __init__(self, resolution=0.05):
+        self.resolution = float(resolution)
         self._origin = (0.0, 0.0)
-        self._resolution = 0.0
         self._width = 0
         self._height = 0
-        self._coarse = None
-        self._coarse_width = 0
-        self._coarse_height = 0
+        self._hard = None
+        self._unknown = None
+        self._mask = FootprintMask()
+        self._cache = {}
 
     @property
-    def ready(self) -> bool:
-        return self._costmap is not None
+    def ready(self):
+        return self._hard is not None
 
-    def update_costmap(self, message) -> None:
+    def update_map(self, message):
         width = int(message.info.width)
         height = int(message.info.height)
-        resolution = float(message.info.resolution)
-        if width <= 0 or height <= 0 or resolution <= 0.0:
+        res = float(message.info.resolution)
+        if width <= 0 or height <= 0 or res <= 0.0:
             return
         data = np.asarray(message.data, dtype=np.int16).reshape(height, width)
-        self._costmap = data
-        self._origin = (float(message.info.origin.position.x),
-                        float(message.info.origin.position.y))
-        self._resolution = resolution
-        self._width = width
-        self._height = height
-        self._build_coarse()
+        factor = max(1, int(round(res / self.resolution)))
+        rows = height * factor
+        cols = width * factor
+        up = np.repeat(np.repeat(data, factor, axis=1), factor, axis=0)
+        origin_x = float(message.info.origin.position.x)
+        origin_y = float(message.info.origin.position.y)
+        self._origin = (origin_x, origin_y)
+        self._width = cols
+        self._height = rows
+        self._hard = (up >= 65).astype(np.uint8)
+        self._unknown = (up < 0).astype(np.uint8)
+        self._cache = {}
 
-    def _build_coarse(self) -> None:
-        """Понижает разрешение, сохраняя максимум стоимости в каждой ячейке."""
-        factor = max(1, int(round(self.coarse_resolution / self._resolution)))
-        self.coarse_factor = factor
-        rows = int(math.ceil(self._height / factor))
-        cols = int(math.ceil(self._width / factor))
-        padded = np.full((rows * factor, cols * factor), -1, dtype=np.int16)
-        padded[:self._height, :self._width] = self._costmap
-        blocks = padded.reshape(rows, factor, cols, factor)
-        # Неизвестное пространство считаем запрещённым.
-        coarse = blocks.max(axis=(1, 3))
-        coarse[blocks.min(axis=(1, 3)) < 0] = 100
-        self._coarse = coarse
-        self._coarse_width = cols
-        self._coarse_height = rows
+    def _cell(self, x, y):
+        return (int(math.floor((x - self._origin[0]) / self.resolution)),
+                int(math.floor((y - self._origin[1]) / self.resolution)))
 
-    def _world_to_cell(self, x: float, y: float):
-        col = int(math.floor((x - self._origin[0]) / self.coarse_resolution))
-        row = int(math.floor((y - self._origin[1]) / self.coarse_resolution))
-        return col, row
+    def _world(self, col, row):
+        return (self._origin[0] + (col + 0.5) * self.resolution,
+                self._origin[1] + (row + 0.5) * self.resolution)
 
-    def _cell_to_world(self, col: int, row: int):
-        return (self._origin[0] + (col + 0.5) * self.coarse_resolution,
-                self._origin[1] + (row + 0.5) * self.coarse_resolution)
-
-    def _cell_blocked(self, col: int, row: int) -> bool:
-        if col < 0 or row < 0 or col >= self._coarse_width or row >= self._coarse_height:
+    def _blocked(self, col, row, mi):
+        if col < 0 or row < 0 or col >= self._width or row >= self._height:
             return True
-        return int(self._coarse[row, col]) >= self.blocked_cost
+        key = (mi, col, row)
+        cached = self._cache.get(key)
+        if cached is not None:
+            return cached
+        mask = self._mask.masks[mi]
+        ii = row - mask[:, 1]
+        jj = col - mask[:, 0]
+        if ((ii < 0) | (ii >= self._height) | (jj < 0) | (jj >= self._width)).any():
+            result = True
+        else:
+            result = bool(self._hard[ii, jj].any() or self._unknown[ii, jj].any())
+        if len(self._cache) > 600000:
+            self._cache.clear()
+        self._cache[key] = result
+        return result
 
-    def _nearest_free(self, col: int, row: int):
-        if not self._cell_blocked(col, row):
+    def _leg_blocked(self, a, b, mi):
+        dx = b[0] - a[0]
+        dy = b[1] - a[1]
+        n = max(1, int(math.ceil(math.hypot(dx, dy) / (self.resolution * 0.5))))
+        for i in range(n + 1):
+            r = i / n
+            col, row = self._cell(a[0] + dx * r, a[1] + dy * r)
+            if self._blocked(col, row, mi):
+                return True
+        return False
+
+    def _nearest_free(self, col, row, mi):
+        if not self._blocked(col, row, mi):
             return col, row
-        for radius in range(1, 21):
+        for radius in range(1, 10):
             best = None
-            best_distance = math.inf
+            best_d = 1e9
             for dx in range(-radius, radius + 1):
                 for dy in (-radius, radius):
-                    for candidate in ((col + dx, row + dy), (col + dy, row + dx)):
-                        if self._cell_blocked(*candidate):
+                    for cand in ((col + dx, row + dy), (col + dy, row + dx)):
+                        if self._blocked(cand[0], cand[1], mi):
                             continue
-                        distance = math.hypot(candidate[0] - col, candidate[1] - row)
-                        if distance < best_distance:
-                            best_distance = distance
-                            best = candidate
+                        d = math.hypot(cand[0] - col, cand[1] - row)
+                        if d < best_d:
+                            best_d = d
+                            best = cand
             if best is not None:
                 return best
         return None
 
-    def cost_at(self, x: float, y: float) -> int:
-        if self._costmap is None:
-            return 100
-        col = int(math.floor((x - self._origin[0]) / self._resolution))
-        row = int(math.floor((y - self._origin[1]) / self._resolution))
-        if col < 0 or row < 0 or col >= self._width or row >= self._height:
-            return 100
-        value = int(self._costmap[row, col])
-        return 100 if value < 0 else value
-
-    # ------------------------------------------------------------------
-    def segment_clear(self, start, end, margin_cost: int = None) -> bool:
-        """Проверяет прямую по costmap с шагом 2 см."""
-        if self._costmap is None:
-            return False
-        threshold = self.blocked_cost if margin_cost is None else int(margin_cost)
-        dx = float(end[0]) - float(start[0])
-        dy = float(end[1]) - float(start[1])
-        length = math.hypot(dx, dy)
-        steps = max(1, int(math.ceil(length / 0.02)))
-        for index in range(steps + 1):
-            ratio = index / steps
-            x = start[0] + dx * ratio
-            y = start[1] + dy * ratio
-            if self.cost_at(x, y) >= threshold:
-                return False
-        return True
-
-    def _astar(self, start, goal):
-        start_cell = self._nearest_free(*start)
-        goal_cell = self._nearest_free(*goal)
-        if start_cell is None or goal_cell is None:
-            return None
-        open_heap = []
-        start_key = (start_cell[0], start_cell[1])
-        heapq.heappush(open_heap, (0.0, start_key))
-        came_from = {}
-        cost_so_far = {start_key: 0.0}
+    def _astar(self, start_cell, goal_cell, mi):
+        heap = [(0.0, 0.0, start_cell)]
+        came = {}
+        cost = {start_cell: 0.0}
         closed = set()
-        neighbors = (
-            (-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
-            (-1, -1, math.sqrt(2.0)), (-1, 1, math.sqrt(2.0)),
-            (1, -1, math.sqrt(2.0)), (1, 1, math.sqrt(2.0)),
-        )
-        while open_heap:
-            _, current = heapq.heappop(open_heap)
-            if current in closed:
+        neighbors = ((-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
+                     (-1, -1, 1.4142), (-1, 1, 1.4142), (1, -1, 1.4142), (1, 1, 1.4142))
+        while heap:
+            _, _, cur = heapq.heappop(heap)
+            if cur in closed:
                 continue
-            if current == goal_cell:
-                path = [current]
-                while current in came_from:
-                    current = came_from[current]
-                    path.append(current)
+            if cur == goal_cell:
+                path = [cur]
+                while cur in came:
+                    cur = came[cur]
+                    path.append(cur)
                 path.reverse()
                 return path
-            closed.add(current)
+            closed.add(cur)
             for dx, dy, step in neighbors:
-                nxt = (current[0] + dx, current[1] + dy)
-                if nxt in closed or self._cell_blocked(*nxt):
+                nxt = (cur[0] + dx, cur[1] + dy)
+                if nxt in closed or self._blocked(nxt[0], nxt[1], mi):
                     continue
-                # Не срезаем углы у стен.
-                if dx and dy:
-                    if (self._cell_blocked(current[0] + dx, current[1])
-                            or self._cell_blocked(current[0], current[1] + dy)):
-                        continue
-                new_cost = cost_so_far[current] + step
-                if new_cost + 1e-12 >= cost_so_far.get(nxt, math.inf):
+                if dx and dy and (self._blocked(cur[0] + dx, cur[1], mi)
+                                  or self._blocked(cur[0], cur[1] + dy, mi)):
                     continue
-                cost_so_far[nxt] = new_cost
-                heuristic = math.hypot(goal_cell[0] - nxt[0], goal_cell[1] - nxt[1])
-                heapq.heappush(open_heap, (new_cost + heuristic, nxt))
-                came_from[nxt] = current
-            if len(closed) > 120_000:
+                g = cost[cur] + step
+                if g + 1e-12 >= cost.get(nxt, 1e18):
+                    continue
+                cost[nxt] = g
+                heapq.heappush(heap, (g + math.hypot(goal_cell[0] - nxt[0],
+                                                     goal_cell[1] - nxt[1]),
+                                      math.hypot(goal_cell[0] - nxt[0],
+                                                 goal_cell[1] - nxt[1]), nxt))
+                came[nxt] = cur
+            if len(closed) > 200000:
                 return None
         return None
 
-    def plan(self, start, goal):
-        """Возвращает список (x, y) от старта до цели или None."""
-        start = (float(start[0]), float(start[1]))
-        goal = (float(goal[0]), float(goal[1]))
-        if self._costmap is None:
-            return None
-        if self.segment_clear(start, goal):
-            return self._resample([start, goal])
-        coarse_path = self._astar(self._world_to_cell(*start),
-                                  self._world_to_cell(*goal))
-        if not coarse_path:
-            return None
-        points = [start]
-        points.extend(self._cell_to_world(*cell) for cell in coarse_path)
-        points.append(goal)
-        # Убираем петли и склеиваем участки, видимые напрямую.
-        simplified = [points[0]]
-        index = 0
-        while index < len(points) - 1:
-            farthest = index + 1
-            for probe in range(len(points) - 1, index, -1):
-                if self.segment_clear(points[index], points[probe]):
-                    farthest = probe
-                    break
-            simplified.append(points[farthest])
-            index = farthest
-        if simplified[-1] != goal:
-            simplified.append(goal)
-        return self._resample(simplified)
+    def _simplify(self, points, mi):
+        if len(points) <= 2:
+            return points
+        out = [points[0]]
+        i = 0
+        while i < len(points) - 1:
+            j = len(points) - 1
+            while j > i + 1 and self._leg_blocked(points[i], points[j], mi):
+                j -= 1
+            out.append(points[j])
+            i = j
+        return out
 
-    def _resample(self, points, spacing: float = 0.10):
-        if not points:
-            return None
+    def _resample(self, points, spacing=0.08):
         result = [points[0]]
-        for index in range(1, len(points)):
-            ax, ay = points[index - 1]
-            bx, by = points[index]
+        for i in range(1, len(points)):
+            ax, ay = points[i - 1]
+            bx, by = points[i]
             length = math.hypot(bx - ax, by - ay)
             if length < 1e-9:
                 continue
-            count = max(1, int(math.ceil(length / spacing)))
-            for step in range(1, count + 1):
-                ratio = step / count
-                point = (ax + (bx - ax) * ratio, ay + (by - ay) * ratio)
-                if math.hypot(point[0] - result[-1][0], point[1] - result[-1][1]) > 1e-6:
-                    result.append(point)
+            n = max(1, int(math.ceil(length / spacing)))
+            for k in range(1, n + 1):
+                r = k / n
+                p = (ax + (bx - ax) * r, ay + (by - ay) * r)
+                if math.hypot(p[0] - result[-1][0], p[1] - result[-1][1]) > 1e-6:
+                    result.append(p)
         if len(result) < 2:
-            return None
+            result.append((points[-1][0], points[-1][1]))
         return result
+
+    def plan(self, start, goal, goal_yaw=0.0):
+        if self._hard is None:
+            return None
+        start = (float(start[0]), float(start[1]))
+        goal = (float(goal[0]), float(goal[1]))
+        start_cell = self._cell(*start)
+        goal_cell = self._cell(*goal)
+        count = len(self._mask.masks)
+        for mi in range(count):
+            if self._blocked(start_cell[0], start_cell[1], mi):
+                continue
+            goal_free = self._nearest_free(goal_cell[0], goal_cell[1], mi)
+            if goal_free is None:
+                continue
+            if not self._leg_blocked(start, goal, mi):
+                return self._resample([start, goal])
+            free_start = self._nearest_free(start_cell[0], start_cell[1], mi)
+            if free_start is None:
+                continue
+            cells = self._astar(free_start, goal_free, mi)
+            if not cells:
+                continue
+            pts = [start] + [self._world(*c) for c in cells] + [goal]
+            return self._resample(self._simplify(pts, mi))
+        return None
