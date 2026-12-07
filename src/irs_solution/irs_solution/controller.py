@@ -18,6 +18,7 @@ class PathFollower:
         self.position_tolerance = float(position_tolerance)
         self.yaw_tolerance = float(yaw_tolerance)
         self.hold_time = float(hold_time)
+        self.settle_time = 2.5
         self.reset(None, 0.0)
 
     def reset(self, path, goal_yaw):
@@ -101,19 +102,24 @@ class PathFollower:
                 return self.update(pose, dt)
             if abs(err) > self.yaw_tolerance:
                 self.hold_elapsed = 0.0
-                return 0.0, max(-0.35, min(0.35, 1.4 * err))
+                return 0.0, max(-0.25, min(0.25, 1.0 * err))
+            self.hold_elapsed += max(0.0, float(dt))
+            if self.hold_elapsed < self.settle_time:
+                return 0.0, 0.0
             self.phase = 'hold'
             self.hold_elapsed = 0.0
 
         if self.phase == 'hold':
             err = wrap_angle(self.goal_yaw - pose[2])
-            if distance_to_goal <= self.position_tolerance * 2.0 and abs(err) <= self.yaw_tolerance * 2.5:
-                self.hold_elapsed += max(0.0, float(dt))
-            else:
+            ok = (distance_to_goal <= self.position_tolerance * 2.0
+                  and abs(err) <= self.yaw_tolerance * 2.5)
+            if not ok:
                 self.hold_elapsed = 0.0
                 if distance_to_goal > self.position_tolerance * 2.5:
                     self.phase = 'track'
                     return self.update(pose, dt)
+                return 0.0, 0.0
+            self.hold_elapsed += max(0.0, float(dt))
             return 0.0, 0.0
 
         return 0.0, 0.0
